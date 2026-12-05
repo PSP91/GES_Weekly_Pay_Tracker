@@ -1275,10 +1275,37 @@
         return pattern[cycleIndex];
     }
 
-    function toggleBankHolidayWorked(weekKey) {
-        bankHolidayWorkedData[weekKey] = !bankHolidayWorkedData[weekKey];
+    function toggleBankHolidayWorked(bhKey) {
+        bankHolidayWorkedData[bhKey] = !bankHolidayWorkedData[bhKey];
         localStorage.setItem('payroll-bh-worked', JSON.stringify(bankHolidayWorkedData));
         renderSchedule();
+    }
+
+    function getBankHolidaysInRange(startDate, endDate) {
+        const holidays = [];
+        const chk = new Date(startDate);
+        while (chk <= endDate) {
+            const key = getLocalDateString(chk);
+            if (bankHolidays[key]) {
+                holidays.push({ key, name: bankHolidays[key], date: new Date(chk) });
+            }
+            chk.setDate(chk.getDate() + 1);
+        }
+        return holidays;
+    }
+
+    function getWorkedBhCount(bhKeys) {
+        if (!bhKeys || bhKeys.length === 0) return 0;
+        return bhKeys.filter(k => !!bankHolidayWorkedData[k]).length;
+    }
+
+    function calculatePeriodPay({ rate, stdHours, otHours, otMultiplier, extraPay = 0, bhMultiplier, bhPayHours, workedBhCount, pensionRate, studentLoanPlan, salarySacrifice }) {
+        const upgradedBhHours = workedBhCount > 0 ? Math.min(stdHours, bhPayHours * workedBhCount) : 0;
+        const bhBonusPay = (rate * Math.max(0, bhMultiplier - 1)) * upgradedBhHours;
+        const weekGross = (rate * stdHours) + ((rate * otMultiplier) * otHours) + extraPay + bhBonusPay;
+        const deductions = calculateUKDeductions(weekGross, pensionRate, studentLoanPlan, salarySacrifice);
+        const totalHours = stdHours + otHours;
+        return { weekGross, deductions, totalHours };
     }
 
     function parseTaxCode(codeStr) {
@@ -1457,27 +1484,18 @@
             let weekStart = new Date(weekEnd);
             weekStart.setDate(weekStart.getDate() - 6);
 
-            let hasHolidays = false;
-            let chk = new Date(weekStart);
-            while (chk <= weekEnd) {
-                if (bankHolidays[getLocalDateString(chk)]) {
-                    hasHolidays = true; break;
-                }
-                chk.setDate(chk.getDate() + 1);
-            }
+            const holidays = getBankHolidaysInRange(weekStart, weekEnd);
+            const workedBhCount = getWorkedBhCount(holidays.map(h => h.key));
 
             const weekOt = weeklyOvertimeData[weekKey] || {};
             const otHours = parseFloat(weekOt.hours) || 0;
             const otMultiplier = parseFloat(weekOt.rate) || 1.5;
-            const isBhWorked = !!bankHolidayWorkedData[weekKey];
             const extraPay = parseFloat(weeklyExtraPayData[weekKey]) || 0;
 
-            let weekGross = (rate * stdHours) + ((rate * otMultiplier) * otHours) + extraPay;
-            if (hasHolidays && isBhWorked) {
-                weekGross += (rate * bhMultiplier) * bhPayHours;
-            }
-
-            const weekDeductions = calculateUKDeductions(weekGross, pensionRate, studentLoanPlan, salarySacrifice);
+            const { weekGross, deductions: weekDeductions } = calculatePeriodPay({
+                rate, stdHours, otHours, otMultiplier, extraPay, bhMultiplier, bhPayHours,
+                workedBhCount, pensionRate, studentLoanPlan, salarySacrifice
+            });
             
             ytdGross += weekGross;
             ytdNet += weekDeductions.net;
@@ -1568,21 +1586,13 @@
 
                 const pTaxInfo = getUKTaxInfo(pDate);
                 const weekKey = getLocalDateString(pDate);
-                const isBhWorked = !!bankHolidayWorkedData[weekKey];
-
-                let hasHolidays = false;
-                let chk = new Date(weekStart);
-                while (chk <= weekEnd) {
-                    if (bankHolidays[getLocalDateString(chk)]) {
-                        hasHolidays = true;
-                        break;
-                    }
-                    chk.setDate(chk.getDate() + 1);
-                }
+                const holidays = getBankHolidaysInRange(weekStart, weekEnd);
+                const workedBhCount = getWorkedBhCount(holidays.map(h => h.key));
 
                 const weekOt = weeklyOvertimeData[weekKey] || {};
                 const otHours = parseFloat(weekOt.hours) || 0;
                 const otMultiplier = parseFloat(weekOt.rate) || 1.5;
+                const extraPay = parseFloat(weeklyExtraPayData[weekKey]) || 0;
 
                 const rate = parseFloat(rateInput.value) || 0;
                 const stdHours = getShiftPatternHours(pTaxInfo.weekNum);
@@ -1590,13 +1600,12 @@
                 const pensionRate = (parseFloat(pensionRateSelect.value) || 0) / 100;
                 const studentLoanPlan = studentLoanSelect.value;
                 const salarySacrifice = parseFloat(salarySacrificeInput.value) || 0;
+                const bhPayHours = currentBhHours > 0 ? currentBhHours : 12;
 
-                let weekGross = (rate * stdHours) + ((rate * otMultiplier) * otHours);
-                if (hasHolidays && isBhWorked) {
-                    const bhHours = currentBhHours > 0 ? currentBhHours : 12;
-                    weekGross += (rate * bhMultiplier) * bhHours;
-                }
-                const weekDeductions = calculateUKDeductions(weekGross, pensionRate, studentLoanPlan, salarySacrifice);
+                const { deductions: weekDeductions } = calculatePeriodPay({
+                    rate, stdHours, otHours, otMultiplier, extraPay, bhMultiplier, bhPayHours,
+                    workedBhCount, pensionRate, studentLoanPlan, salarySacrifice
+                });
                 monthNetTotal += weekDeductions.net;
             });
 
@@ -1629,19 +1638,11 @@
 
             const taxInfo = getUKTaxInfo(payDate);
             const weekKey = getLocalDateString(payDate);
-            const isBhWorked = !!bankHolidayWorkedData[weekKey];
 
             // Check ONLY within the 7-day worked week
-            let holidaysInCycle = [];
-            let checkDate = new Date(weekStart);
-            while (checkDate <= weekEnd) {
-                const key = getLocalDateString(checkDate);
-                if (bankHolidays[key]) {
-                    holidaysInCycle.push({ name: bankHolidays[key], date: new Date(checkDate) });
-                }
-                checkDate.setDate(checkDate.getDate() + 1);
-            }
-
+            const holidaysInCycle = getBankHolidaysInRange(weekStart, weekEnd);
+            const bhKeys = holidaysInCycle.map(h => h.key);
+            const workedBhCount = getWorkedBhCount(bhKeys);
             const hasBankHoliday = holidaysInCycle.length > 0;
 
             const weekOt = weeklyOvertimeData[weekKey] || {};
@@ -1658,25 +1659,22 @@
             const extraPay = parseFloat(weeklyExtraPayData[weekKey]) || 0;
 
             const bhPayHours = currentBhHours > 0 ? currentBhHours : 12;
-            let weekGross = (rate * stdHours) + ((rate * otMultiplier) * otHours) + extraPay;
-            if (hasBankHoliday && isBhWorked) {
-                weekGross += (rate * bhMultiplier) * bhPayHours;
-            }
-            const weekDeductions = calculateUKDeductions(weekGross, pensionRate, studentLoanPlan, salarySacrifice);
+            const { weekGross, deductions: weekDeductions, totalHours } = calculatePeriodPay({
+                rate, stdHours, otHours, otMultiplier, extraPay, bhMultiplier, bhPayHours,
+                workedBhCount, pensionRate, studentLoanPlan, salarySacrifice
+            });
             const displayNet = weekDeductions.net;
-
-            const totalHours = stdHours + otHours + (hasBankHoliday && isBhWorked ? bhPayHours : 0);
 
             const card = document.createElement('article');
             card.className = 'card';
             card.dataset.weekKey = weekKey;
             card.dataset.taxWeek = taxInfo.weekNum;
-            card.dataset.hasBh = hasBankHoliday ? '1' : '0';
+            card.dataset.bhDates = bhKeys.join(',');
             card.innerHTML = `
                 <div class="card-header">
                     <div class="card-title">Pay Week ${taxInfo.weekNum}</div>
                     ${displayNet > 0 ? `
-                        <div class="pay-est-badge ${isBhWorked || otHours > 0 || extraPay !== 0 ? 'bh-boost' : ''}">
+                        <div class="pay-est-badge ${workedBhCount > 0 || otHours > 0 || extraPay !== 0 ? 'bh-boost' : ''}">
                             Take-Home ${formatCurrency(displayNet)} (${totalHours}h)
                         </div>
                     ` : ''}
@@ -1758,17 +1756,20 @@
                     </div>
                 </details>
                 ` : ''}
-                ${hasBankHoliday ? holidaysInCycle.map(h => `
-                    <div class="holiday-card-banner ${isBhWorked ? 'worked' : 'off'}">
+                ${hasBankHoliday ? holidaysInCycle.map(h => {
+                    const isThisBhWorked = !!bankHolidayWorkedData[h.key];
+                    return `
+                    <div class="holiday-card-banner ${isThisBhWorked ? 'worked' : 'off'}">
                         <div class="holiday-info">
                             <span>🌴</span>
-                            <span><strong>${h.name} (${formatDate(h.date, { day: 'numeric', month: 'short' })}):</strong> ${isBhWorked ? 'Worked (+BH Pay)' : 'Rest Day (Off)'}</span>
+                            <span><strong>${h.name} (${formatDate(h.date, { day: 'numeric', month: 'short' })}):</strong> ${isThisBhWorked ? `Worked (${bhMultiplier}x Rate)` : 'Rest Day (Off)'}</span>
                         </div>
-                        <button type="button" class="bh-toggle-btn ${isBhWorked ? 'btn-worked' : 'btn-off'}" onclick="toggleBankHolidayWorked('${weekKey}')">
-                            ${isBhWorked ? '✓ Worked' : 'Set as Worked'}
+                        <button type="button" class="bh-toggle-btn ${isThisBhWorked ? 'btn-worked' : 'btn-off'}" onclick="toggleBankHolidayWorked('${h.key}')">
+                            ${isThisBhWorked ? '✓ Worked' : 'Set as Worked'}
                         </button>
                     </div>
-                `).join('') : ''}
+                `;
+                }).join('') : ''}
             `;
             container.appendChild(card);
         });
@@ -1778,7 +1779,7 @@
     function updateSingleCardUI(card) {
         const weekKey = card.dataset.weekKey;
         const taxWeekNum = parseInt(card.dataset.taxWeek, 10);
-        const hasBankHoliday = card.dataset.hasBh === '1';
+        const bhDates = card.dataset.bhDates ? card.dataset.bhDates.split(',').filter(Boolean) : [];
 
         const hoursInput = card.querySelector('.ot-hours-input');
         const rateSelect = card.querySelector('.ot-rate-select');
@@ -1795,7 +1796,7 @@
         weeklyExtraPayData[weekKey] = extraPay;
         localStorage.setItem('payroll-extra-pay', JSON.stringify(weeklyExtraPayData));
 
-        const isBhWorked = !!bankHolidayWorkedData[weekKey];
+        const workedBhCount = getWorkedBhCount(bhDates);
         const rate = parseFloat(rateInput.value) || 0;
         const stdHours = getShiftPatternHours(taxWeekNum);
         const bhMultiplier = parseFloat(bhMultiplierSelect.value) || 2.0;
@@ -1804,13 +1805,11 @@
         const salarySacrifice = parseFloat(salarySacrificeInput.value) || 0;
 
         const bhPayHours = currentBhHours > 0 ? currentBhHours : 12;
-        let weekGross = (rate * stdHours) + ((rate * otMultiplier) * otHours) + extraPay;
-        if (hasBankHoliday && isBhWorked) {
-            weekGross += (rate * bhMultiplier) * bhPayHours;
-        }
-        const weekDeductions = calculateUKDeductions(weekGross, pensionRate, studentLoanPlan, salarySacrifice);
+        const { weekGross, deductions: weekDeductions, totalHours } = calculatePeriodPay({
+            rate, stdHours, otHours, otMultiplier, extraPay, bhMultiplier, bhPayHours,
+            workedBhCount, pensionRate, studentLoanPlan, salarySacrifice
+        });
         const displayNet = weekDeductions.net;
-        const totalHours = stdHours + otHours + (hasBankHoliday && isBhWorked ? bhPayHours : 0);
 
         // Update badge
         const cardHeader = card.querySelector('.card-header');
@@ -1820,7 +1819,7 @@
                 badgeEl = document.createElement('div');
                 cardHeader.appendChild(badgeEl);
             }
-            badgeEl.className = `pay-est-badge ${isBhWorked || otHours > 0 || extraPay !== 0 ? 'bh-boost' : ''}`;
+            badgeEl.className = `pay-est-badge ${workedBhCount > 0 || otHours > 0 || extraPay !== 0 ? 'bh-boost' : ''}`;
             badgeEl.textContent = `Take-Home ${formatCurrency(displayNet)} (${totalHours}h)`;
         } else if (badgeEl) {
             badgeEl.remove();
@@ -1898,9 +1897,8 @@
         const cards = document.querySelectorAll('#schedule-container .card');
         let monthNetTotal = 0;
         cards.forEach(c => {
-            const weekKey = c.dataset.weekKey;
             const taxWeekNum = parseInt(c.dataset.taxWeek, 10);
-            const hasBankHoliday = c.dataset.hasBh === '1';
+            const bhDates = c.dataset.bhDates ? c.dataset.bhDates.split(',').filter(Boolean) : [];
 
             const hoursInput = c.querySelector('.ot-hours-input');
             const rateSelect = c.querySelector('.ot-rate-select');
@@ -1909,7 +1907,7 @@
             const otMultiplier = rateSelect ? (parseFloat(rateSelect.value) || 1.5) : 1.5;
             const extraPay = extraPayInput ? (parseFloat(extraPayInput.value) || 0) : 0;
 
-            const isBhWorked = !!bankHolidayWorkedData[weekKey];
+            const workedBhCount = getWorkedBhCount(bhDates);
             const rate = parseFloat(rateInput.value) || 0;
             const stdHours = getShiftPatternHours(taxWeekNum);
             const bhMultiplier = parseFloat(bhMultiplierSelect.value) || 2.0;
@@ -1918,11 +1916,10 @@
             const salarySacrifice = parseFloat(salarySacrificeInput.value) || 0;
 
             const bhPayHours = currentBhHours > 0 ? currentBhHours : 12;
-            let weekGross = (rate * stdHours) + ((rate * otMultiplier) * otHours) + extraPay;
-            if (hasBankHoliday && isBhWorked) {
-                weekGross += (rate * bhMultiplier) * bhPayHours;
-            }
-            const weekDeductions = calculateUKDeductions(weekGross, pensionRate, studentLoanPlan, salarySacrifice);
+            const { deductions: weekDeductions } = calculatePeriodPay({
+                rate, stdHours, otHours, otMultiplier, extraPay, bhMultiplier, bhPayHours,
+                workedBhCount, pensionRate, studentLoanPlan, salarySacrifice
+            });
             monthNetTotal += weekDeductions.net;
         });
         if (monthEstTotal) {
@@ -1977,25 +1974,14 @@
         const pensionRate = (parseFloat(pensionRateSelect.value) || 0) / 100;
         const studentLoanPlan = studentLoanSelect.value;
         const salarySacrifice = parseFloat(salarySacrificeInput.value) || 0;
-        const isBhWorked = !!bankHolidayWorkedData[nextWeekKey];
-
-        let hasHolidays = false;
-        let chk = new Date(weekStart);
-        while (chk <= weekEnd) {
-            if (bankHolidays[getLocalDateString(chk)]) {
-                hasHolidays = true;
-                break;
-            }
-            chk.setDate(chk.getDate() + 1);
-        }
+        const holidays = getBankHolidaysInRange(weekStart, weekEnd);
+        const workedBhCount = getWorkedBhCount(holidays.map(h => h.key));
 
         const bhPayHours = currentBhHours > 0 ? currentBhHours : 12;
-        let weekGross = (rate * stdHours) + ((rate * otMultiplier) * otHours) + extraPay;
-        if (hasHolidays && isBhWorked) {
-            weekGross += (rate * bhMultiplier) * bhPayHours;
-        }
-        const weekDeductions = calculateUKDeductions(weekGross, pensionRate, studentLoanPlan, salarySacrifice);
-        const totalHours = stdHours + otHours + (hasHolidays && isBhWorked ? bhPayHours : 0);
+        const { deductions: weekDeductions, totalHours } = calculatePeriodPay({
+            rate, stdHours, otHours, otMultiplier, extraPay, bhMultiplier, bhPayHours,
+            workedBhCount, pensionRate, studentLoanPlan, salarySacrifice
+        });
 
         if (diffDays <= 0) {
             heroCountdown.innerHTML = "🎉 Today";
